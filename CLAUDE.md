@@ -1,103 +1,92 @@
 # wikigraph
 
-Read-only wikilink graph analysis CLI for Obsidian vaults.
-Designed for 1,000+ page wikis. Zero side effects.
+Read-only wikilink graph analysis CLI for Obsidian vaults. Zero side effects unless `--fix` is explicitly passed.
 
-## Identity
+## Quick Start
 
-wikigraph answers "what is the structural state of this wiki?"
-It does NOT create content (wiki skill), enforce rules (nodex), or fetch data (scripts).
-
-```
-f(directory) → structural report
+```bash
+cargo test                                       # 60 unit + integration tests
+cargo run -- --root tests/fixtures/small build    # run against 5-page fixture
+cargo run -- --root tests/fixtures/small --json lint
 ```
 
-No network. No LLM. No file mutations. No required config.
-
-## Architecture
+## Source Layout
 
 ```
 src/
-├── main.rs          # CLI dispatch (clap)
-├── config.rs        # wikigraph.toml loading (optional file, defaults for everything)
-├── parse.rs         # Markdown scanner: wikilink extraction, frontmatter, title
-├── graph.rs         # Adjacency model: hubs, orphans, components, broken links
-├── normalize.rs     # NFKC slug normalization, rename detection
-├── index.rs         # index.md ↔ disk drift detection and sync
-├── cluster.rs       # Community detection (petgraph + Leiden, v0.3+)
-└── output.rs        # Human-readable + JSON formatters
+├── main.rs        # clap CLI, dispatch, exit codes (0/1/2)
+├── config.rs      # wikigraph.toml with #[serde(default, deny_unknown_fields)]
+├── parse.rs       # vault scan (rayon), frontmatter, wikilink extraction, normalize_slug
+├── graph.rs       # petgraph DiGraph with dual index (id_to_node + name_to_node)
+├── index.rs       # index.md ↔ disk drift, --fix appends missing entries
+├── normalize.rs   # slug scan + --fix (file rename + wikilink rewrite)
+├── cluster.rs     # Louvain modularity optimization (undirected projection)
+├── export.rs      # JSON graph export (nodes + edges + optional community)
+└── output.rs      # report structs (Serialize) + text/JSON formatters
 ```
+
+## Architecture
+
+**Wikilink resolution** is filename-based: `[[concept-a]]` matches any `concept-a.md` regardless of directory depth. Anchors (`#heading`, `^block`) are stripped via `split_wikilink_target()` before resolution.
+
+**Page IDs** are directory-qualified slugs (`wiki/concept-a`). Wikilink targets are filename-only slugs (`concept-a`). Graph lookup uses `name_to_node` (filename slug -> NodeIndex). On duplicate filenames across directories, first alphabetical page ID wins with a warning.
+
+**Mutations** are gated: only `index::fix()` and `normalize::apply()` touch the filesystem, only when `--fix` is passed. `normalize::apply()` pre-checks all rename targets before any rename, and detects slug collisions in `scan()`.
+
+**Determinism**: `parse_vault()` sorts + deduplicates file paths, then sorts parsed pages by ID. All output lists are sorted.
+
+**Exit codes**: 0 = success or no findings. 1 = findings exist (orphans, broken links, drift, unapplied renames). 2 = runtime error.
 
 ## Commands
 
-| Command | Purpose | Output |
+| Command | Finds | Exit 1 when |
 |---|---|---|
-| `build` | Parse all wiki markdown, report node/edge/component counts | Stats |
-| `hubs [--top N]` | Pages with highest total degree (incoming + outgoing) | Ranked list |
-| `orphans` | Pages with zero links in either direction | List |
-| `broken` | Wikilinks pointing to non-existent pages | Source → target pairs |
-| `index-sync [--fix]` | Diff index.md links vs pages on disk | Drift report, optional auto-fix |
-| `normalize [--fix]` | Find slugs violating NFKC/lowercase/hyphen convention | Rename pairs, optional auto-fix |
-| `cluster` | Community detection on wikilink graph (v0.3+) | Topic groups with labels |
-| `lint` | Run all checks in one pass | Combined report |
-| `export [--format json\|graphml]` | Export full graph for external tools | Structured data |
+| `build` | page/link/component stats | never |
+| `hubs [--top N]` | highest-degree pages | never |
+| `orphans` | zero-link pages | orphans found |
+| `broken` | unresolved wikilinks | broken links found |
+| `index-sync [--fix]` | index.md vs disk drift | unfixed drift remains |
+| `normalize [--fix]` | denormalized filenames | unapplied renames |
+| `cluster [--label] [--min-size N]` | Louvain communities, modularity | never |
+| `export [--with-clusters]` | full node-link graph (JSON-only payload) | never |
+| `lint` | all checks combined | any findings |
 
-## Config: wikigraph.toml (optional)
+`--json` (global) wraps every command output in `{"ok": true, "data": {...}}`.
 
-Every field has a sensible default. The file is never required.
+## Config: wikigraph.toml
+
+Optional. Every field defaults. Unknown fields are rejected (`deny_unknown_fields`). `Config::validate()` rejects empty `separator` and empty `dirs`.
 
 ```toml
 [scope]
-dirs = ["wiki/"]                    # directories to scan (default: ["wiki/"])
-exclude = ["wiki/log.md"]           # glob patterns to skip
-follow_links = false                # follow symlinks (default: false)
+dirs = ["wiki"]         # directories to scan (default: ["wiki"])
+exclude = []            # glob patterns to skip
+follow_links = false
 
 [graph]
-hub_min_degree = 5                  # minimum degree to flag as hub (default: 5)
-orphan_exclude = ["wiki/index", "wiki/log"]  # IDs exempt from orphan detection
+min_hub_degree = 5      # minimum degree to appear as hub in lint
+orphan_exclude = []     # page IDs exempt from orphan checks
 
 [normalize]
-case = "lower"                      # lower | preserve (default: lower)
-separator = "-"                     # slug word separator (default: "-")
-unicode = "nfkc"                    # nfkc | nfc | none (default: nfkc)
+case = "lower"          # lower | preserve
+separator = "-"         # slug word separator
+unicode = "nfkc"        # nfkc | nfc | none
 
-[cluster]                           # v0.3+
-algorithm = "leiden"                # leiden | louvain (default: leiden)
-resolution = 1.0                    # clustering resolution
-max_community_fraction = 0.25       # split communities larger than this
+[cluster]
+resolution = 1.0        # higher = smaller communities
+max_iterations = 100
+min_community_size = 1
 
 [output]
-format = "text"                     # text | json (default: text, overridden by --json)
-color = "auto"                      # auto | always | never
+format = "text"         # text | json (overridden by --json flag)
+color = "auto"          # auto | always | never
 ```
-
-## Design Principles
-
-1. **Pure function**: input is a directory path, output is a report. No mutations unless explicitly --fix.
-2. **Config optional**: every setting has a default. wikigraph works on any vault with zero setup.
-3. **Scale to 1000+**: use streaming parsers, avoid loading all file contents into memory simultaneously. Index by ID (HashMap), not by content.
-4. **Deterministic**: same input directory always produces same output. No randomness, no timestamps in output.
-5. **Composable**: `--json` output on every command for piping into jq, scripts, or the wiki skill.
-6. **Incremental-ready**: file hashing for future `--since` support (skip unchanged files on re-scan).
-
-## Performance Budget (1000 pages target)
-
-- `build`: < 500ms (parse + graph construction)
-- `hubs/orphans/broken`: < 50ms after build
-- `lint`: < 1s total
-- Memory: < 100MB for 1000 pages × 10KB average
 
 ## Error Handling
 
-- Missing wiki/ directory → exit 2 with clear message
-- Malformed markdown → warn and skip file, continue scan
-- Missing wikigraph.toml → use all defaults, no warning
-- Invalid wikigraph.toml → exit 2 with parse error location
-
-## Relationship to Other Tools
-
-| Tool | Relationship |
-|---|---|
-| wiki skill | wikigraph is called BY the skill for `/wiki lint` and `/wiki status` |
-| nodex | Separate concern. nodex governs AI Plan/Meeting/Onboarding; wikigraph analyzes wiki/ |
-| Obsidian MCP | wikigraph reads files directly; MCP reads through Obsidian. Both valid, different contexts |
+- Missing scan directory -> exit 2 with path
+- Malformed markdown -> warn to stderr, skip file, continue
+- Missing `wikigraph.toml` -> all defaults silently
+- Invalid `wikigraph.toml` -> exit 2 with parse error context
+- Missing `index.md` -> empty drift (nothing to compare)
+- Normalize slug collision -> skip second file with warning
