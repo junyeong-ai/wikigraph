@@ -5,8 +5,8 @@ Read-only wikilink graph analysis CLI for Obsidian vaults. Zero side effects unl
 ## Quick Start
 
 ```bash
-cargo test                                       # 60 unit + integration tests
-cargo run -- --root tests/fixtures/small build    # run against 5-page fixture
+cargo test
+cargo run -- --root tests/fixtures/small build
 cargo run -- --root tests/fixtures/small --json lint
 ```
 
@@ -85,7 +85,7 @@ color = "auto"          # auto | always | never
 ## Error Handling
 
 - Missing scan directory -> exit 2 with path
-- Malformed markdown -> warn to stderr, skip file, continue
+- Unreadable file (or path) -> warn to stderr, skip, continue
 - Missing `wikigraph.toml` -> all defaults silently
 - Invalid `wikigraph.toml` -> exit 2 with parse error context
 - Missing `index.md` -> empty drift (nothing to compare)
